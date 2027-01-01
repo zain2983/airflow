@@ -17,9 +17,13 @@
 # under the License.
 from __future__ import annotations
 
+import base64
 from collections.abc import Sequence
+from datetime import date, time
+from decimal import Decimal
 from functools import cached_property
 from typing import TYPE_CHECKING, Any
+from uuid import UUID
 
 from airflow.providers.google.cloud.transfers.sql_to_gcs import BaseSQLToGCSOperator
 from airflow.providers.trino.hooks.trino import TrinoHook
@@ -210,11 +214,33 @@ class TrinoToGCSOperator(BaseSQLToGCSOperator):
 
     def convert_type(self, value, schema_type, **kwargs):
         """
-        Do nothing. Trino uses JSON on the transport layer, so types are simple.
+        Convert the Python objects that the Trino client returns to values that are safe for JSON and CSV.
+
+        * Dates, times, timestamps and UUIDs are converted to strings.
+        * Decimals are converted to strings, because floats would lose digits.
+        * Binary values are encoded with base64, as BigQuery requires for BYTES.
+        * Values inside arrays, maps and rows are converted in JSON only.
+
+        Values for Parquet stay as they are, because pyarrow needs the Python objects.
 
         :param value: Trino column value
         :param schema_type: BigQuery data type
         """
+        if self.export_format == "parquet":
+            return value
+        if isinstance(value, Decimal):
+            return format(value, "f")
+        if isinstance(value, (date, time, UUID)):
+            return str(value)
+        if isinstance(value, bytes):
+            return base64.standard_b64encode(value).decode("ascii")
+        if self.export_format == "json":
+            if isinstance(value, (list, tuple)):
+                return [self.convert_type(item, None) for item in value]
+            if isinstance(value, dict):
+                return {
+                    self.convert_type(key, None): self.convert_type(item, None) for key, item in value.items()
+                }
         return value
 
     def get_openlineage_facets_on_start(self) -> OperatorLineage | None:

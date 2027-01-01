@@ -17,8 +17,15 @@
 # under the License.
 from __future__ import annotations
 
+import csv
+import json
+from datetime import date, datetime, time, timedelta, timezone
+from decimal import Decimal
+from pathlib import Path
 from unittest.mock import MagicMock, patch
+from uuid import UUID
 
+import pyarrow.parquet as pq
 import pytest
 
 from airflow.models import Connection
@@ -50,6 +57,23 @@ CSV_LINES = [
 ]
 SCHEMA_FILENAME = "schema_test.json"
 SCHEMA_JSON = b'[{"name": "some_num", "type": "INT64"}, {"name": "some_str", "type": "STRING"}]'
+
+CET = timezone(timedelta(hours=1))
+# Trino type, the Python object that the Trino client returns for it, and the text expected in JSON and CSV
+PYTHON_OBJECTS = [
+    ("date", date(2024, 2, 29), "2024-02-29"),
+    ("time(3)", time(10, 11, 12, 123000), "10:11:12.123000"),
+    ("timestamp(3)", datetime(2024, 2, 29, 10, 11, 12, 123000), "2024-02-29 10:11:12.123000"),
+    (
+        "timestamp(3) with time zone",
+        datetime(2024, 2, 29, 10, 11, 12, tzinfo=CET),
+        "2024-02-29 10:11:12+01:00",
+    ),
+    ("decimal(38,2)", Decimal("123456789012345678901234567.10"), "123456789012345678901234567.10"),
+    ("decimal(18,8)", Decimal("0.00000000"), "0.00000000"),
+    ("varbinary", b"\xde\xad\xbe\xef", "3q2+7w=="),
+    ("uuid", UUID("12151fd2-7586-11e9-8f9e-2a86e4085a59"), "12151fd2-7586-11e9-8f9e-2a86e4085a59"),
+]
 
 
 class TestTrinoToGCSOperator:
@@ -333,6 +357,65 @@ class TestTrinoToGCSOperator:
 
         # once for the file and once for the schema
         assert mock_gcs_hook.return_value.upload.call_count == 2
+
+    @patch("airflow.providers.google.cloud.transfers.sql_to_gcs.GCSHook", autospec=True)
+    @patch("airflow.providers.google.cloud.transfers.trino_to_gcs.TrinoHook", autospec=True)
+    def _export(self, columns, export_format, read, mock_trino_hook, mock_gcs_hook):
+        """Export one row of (Trino type, value) columns named c0, c1, ... and return ``read(path)`` of the file."""
+        uploaded = []
+        cursor = mock_trino_hook.return_value.get_conn.return_value.cursor.return_value
+        cursor.description = [
+            (f"c{i}", trino_type, None, None, None, None, None) for i, (trino_type, _) in enumerate(columns)
+        ]
+        cursor.fetchone.side_effect = [[value for _, value in columns], None]
+        mock_gcs_hook.return_value.upload.side_effect = lambda bucket, obj, path, **kwargs: uploaded.append(
+            read(path)
+        )
+
+        TrinoToGCSOperator(
+            task_id=TASK_ID, sql=SQL, bucket=BUCKET, filename=FILENAME, export_format=export_format
+        ).execute({})
+
+        assert len(uploaded) == 1
+        return uploaded[0]
+
+    @pytest.mark.parametrize(
+        ("export_format", "read"),
+        [
+            ("json", lambda path: json.loads(Path(path).read_text())),
+            ("csv", lambda path: next(csv.DictReader(Path(path).read_text().splitlines()))),
+        ],
+        ids=["json", "csv"],
+    )
+    def test_save_python_objects(self, export_format, read):
+        columns = [(trino_type, value) for trino_type, value, _ in PYTHON_OBJECTS]
+
+        row = self._export(columns, export_format, read)
+
+        assert row == {f"c{i}": text for i, (_, _, text) in enumerate(PYTHON_OBJECTS)}
+
+    def test_save_nested_python_objects_as_json(self):
+        columns = [
+            ("array(date)", [date(2024, 2, 29), None]),
+            ("map(date, decimal(10,2))", {date(2024, 2, 29): Decimal("1.20")}),
+            ("row(a array(decimal(10,2)), b varchar)", ([Decimal("1.20")], "x")),
+        ]
+
+        row = self._export(columns, "json", lambda path: json.loads(Path(path).read_text()))
+
+        assert row == {"c0": ["2024-02-29", None], "c1": {"2024-02-29": "1.20"}, "c2": [["1.20"], "x"]}
+
+    def test_save_python_objects_as_parquet(self):
+        """pyarrow needs the Python objects, so they must not become text."""
+        columns = [
+            ("date", date(2024, 2, 29)),
+            ("timestamp(0)", datetime(2024, 2, 29, 10, 11, 12)),
+            ("varbinary", b"\xde\xad\xbe\xef"),
+        ]
+
+        rows = self._export(columns, "parquet", lambda path: pq.read_table(path).to_pylist())
+
+        assert rows == [{f"c{i}": value for i, (_, value) in enumerate(columns)}]
 
     @pytest.mark.parametrize(
         ("connection_port", "default_port", "expected_port"),

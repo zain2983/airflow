@@ -27,6 +27,10 @@
 Changelog
 ---------
 
+.. note::
+    ``TrinoToGCSOperator`` now writes ``VARBINARY`` columns in CSV files as base64, which BigQuery requires
+    for ``BYTES``, instead of the Python text ``b'...'``. Adapt anything that reads the old text.
+
 23.3.0
 ......
 
