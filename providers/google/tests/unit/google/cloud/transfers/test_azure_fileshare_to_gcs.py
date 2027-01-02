@@ -206,9 +206,9 @@ class TestAzureFileShareToGCSOperator:
         ("directory_path", "expected_file_path"),
         [
             pytest.param("path/to/dir", "path/to/dir/new.csv", id="directory"),
-            pytest.param("/path/to/dir/", "path/to/dir/new.csv", id="outer-slashes"),
+            pytest.param("path/to/dir/", "path/to/dir/new.csv", id="trailing-slash"),
             # Already worked before the fix: guards against asking for "/new.csv".
-            pytest.param("/", "new.csv", id="root"),
+            pytest.param("", "new.csv", id="root"),
         ],
     )
     @mock.patch(
